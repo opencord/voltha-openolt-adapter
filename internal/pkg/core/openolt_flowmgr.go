@@ -2222,6 +2222,10 @@ func (f *OpenOltFlowMgr) clearFlowFromDeviceAndResourceManager(ctx context.Conte
 // RemoveFlow removes the flow from the device
 func (f *OpenOltFlowMgr) RemoveFlow(ctx context.Context, flow *ofp.OfpFlowStats) error {
 	logger.Debugw(ctx, "removing-flow", log.Fields{"flow-id": flow.Id})
+	if flows.HasGroup(flow) {
+		return f.clearFlowFromDeviceAndResourceManager(ctx, flow, Multicast, 0)
+	}
+
 	var direction string
 	actionInfo := make(map[string]interface{})
 
@@ -2237,9 +2241,11 @@ func (f *OpenOltFlowMgr) RemoveFlow(ctx context.Context, flow *ofp.OfpFlowStats)
 		}
 	}
 
-	if flows.HasGroup(flow) {
-		direction = Multicast
-	} else if plt.IsUpstream(actionInfo[Output].(uint32)) {
+	output, ok := actionInfo[Output].(uint32)
+	if !ok {
+		return olterrors.NewErrInvalidValue(log.Fields{"output-port": nil, "flow-id": flow.Id}, nil).Log()
+	}
+	if plt.IsUpstream(output) {
 		direction = Upstream
 	} else {
 		direction = Downstream
@@ -2247,13 +2253,17 @@ func (f *OpenOltFlowMgr) RemoveFlow(ctx context.Context, flow *ofp.OfpFlowStats)
 
 	var nni_port uint32
 	if direction == Upstream {
-		if !plt.IsControllerBoundFlow(actionInfo[Output].(uint32)) {
-			nni_port = actionInfo[Output].(uint32) & 0x1f // convert e.g. 16777220 to port 4
+		if !plt.IsControllerBoundFlow(output) {
+			nni_port = output & 0x1f // convert e.g. 16777220 to port 4
 		}
 	} else {
 		classifierInfo := make(map[string]interface{})
 		formulateClassifierInfoFromFlow(ctx, classifierInfo, flow)
-		nni_port = classifierInfo[InPort].(uint32) & 0x1f // convert e.g. 16777220 to port 4
+		inPort, ok := classifierInfo[InPort].(uint32)
+		if !ok {
+			return olterrors.NewErrInvalidValue(log.Fields{"input-port": nil, "flow-id": flow.Id}, nil).Log()
+		}
+		nni_port = inPort & 0x1f // convert e.g. 16777220 to port 4
 	}
 
 	// Serialize flow removes on a per subscriber basis

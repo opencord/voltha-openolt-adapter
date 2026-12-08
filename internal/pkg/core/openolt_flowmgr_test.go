@@ -33,9 +33,20 @@ import (
 	ofp "github.com/opencord/voltha-protos/v5/go/openflow_13"
 	openoltpb2 "github.com/opencord/voltha-protos/v5/go/openolt"
 	tp_pb "github.com/opencord/voltha-protos/v5/go/tech_profile"
+	"google.golang.org/grpc"
 )
 
 var flowMgr []*OpenOltFlowMgr
+
+type recordingFlowRemoveClient struct {
+	mocks.MockOpenoltClient
+	removed *openoltpb2.Flow
+}
+
+func (c *recordingFlowRemoveClient) FlowRemove(_ context.Context, flow *openoltpb2.Flow, _ ...grpc.CallOption) (*openoltpb2.Empty, error) {
+	c.removed = flow
+	return &openoltpb2.Empty{}, nil
+}
 
 func init() {
 	_, _ = log.SetDefaultLogger(log.JSON, log.DebugLevel, nil)
@@ -412,6 +423,55 @@ func TestOpenOltFlowMgr_RemoveFlow(t *testing.T) {
 		})
 	}
 	// t.Error("=====")
+}
+
+func TestOpenOltFlowMgr_RemoveFlowMissingPorts(t *testing.T) {
+	ctx := context.Background()
+	client := &recordingFlowRemoveClient{}
+	deviceHandler := flowMgr[0].deviceHandler
+	originalClient := deviceHandler.Client
+	deviceHandler.Client = client
+	defer func() { deviceHandler.Client = originalClient }()
+
+	tests := []struct {
+		name        string
+		matchFields []*ofp.OfpOxmOfbField
+		actions     []*ofp.OfpAction
+		wantErr     bool
+	}{
+		{
+			name:    "multicast without input or output port",
+			actions: []*ofp.OfpAction{fu.Group(1)},
+		},
+		{
+			name:    "unicast without output port",
+			actions: []*ofp.OfpAction{},
+			wantErr: true,
+		},
+		{
+			name:    "downstream without input port",
+			actions: []*ofp.OfpAction{fu.Output(1)},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			flow, err := fu.MkFlowStat(&fu.FlowArgs{MatchFields: tt.matchFields, Actions: tt.actions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := flowMgr[0].RemoveFlow(ctx, flow); (err != nil) != tt.wantErr {
+				t.Errorf("RemoveFlow() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && (client.removed == nil || client.removed.FlowId != flow.Id || client.removed.FlowType != Multicast) {
+				t.Errorf("RemoveFlow() did not remove the multicast flow: %v", client.removed)
+			}
+			if tt.wantErr && client.removed != nil {
+				t.Errorf("RemoveFlow() removed an invalid flow: %v", client.removed)
+			}
+			client.removed = nil
+		})
+	}
 }
 
 func TestOpenOltFlowMgr_AddFlow(t *testing.T) {
