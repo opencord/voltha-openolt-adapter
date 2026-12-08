@@ -40,6 +40,8 @@ import (
 	cmn "github.com/opencord/voltha-protos/v5/go/common"
 	ia "github.com/opencord/voltha-protos/v5/go/inter_adapter"
 	of "github.com/opencord/voltha-protos/v5/go/openflow_13"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	oop "github.com/opencord/voltha-protos/v5/go/openolt"
 	"github.com/opencord/voltha-protos/v5/go/voltha"
@@ -1044,19 +1046,36 @@ func TestDeviceHandler_handleOltIndication(t *testing.T) {
 }
 
 func TestDeviceHandler_AdoptDevice(t *testing.T) {
-	dh1 := newMockDeviceHandler()
-	dh2 := negativeDeviceHandler()
-	type args struct {
-		device *voltha.Device
+	// postInit requires the southbound connection established by doStateInit. NewClient
+	// does not dial, so this needs no reachable OLT.
+	newConn := func(t *testing.T) *grpc.ClientConn {
+		conn, err := grpc.NewClient("passthrough:///mock-olt", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
 	}
+
+	dh1 := newMockDeviceHandler()
+	dh1.clientCon = newConn(t)
+	dh2 := negativeDeviceHandler()
+	dh2.clientCon = newConn(t)
+	dhNoConn := newMockDeviceHandler()
+	dhDeleting := newMockDeviceHandler()
+	dhDeleting.clientCon = newConn(t)
+	dhDeleting.setDeviceDeletionInProgressFlag(true)
+
 	tests := []struct {
 		name          string
 		devicehandler *DeviceHandler
-		args          args
+		wantErr       bool
 	}{
 		// TODO: Add test cases.
-		{"AdoptDevice-1", dh1, args{device: dh1.device}},
-		{"AdoptDevice-2", dh2, args{device: dh2.device}},
+		{"AdoptDevice-1", dh1, false},
+		{"AdoptDevice-2", dh2, false},
+		{"AdoptDevice-no-connection", dhNoConn, true},
+		{"AdoptDevice-deletion-in-progress", dhDeleting, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1065,8 +1084,13 @@ func TestDeviceHandler_AdoptDevice(t *testing.T) {
 			// dh.AdoptDevice(tt.args.device)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := tt.devicehandler.postInit(ctx); err != nil {
-				t.Error(err)
+			prevClient := tt.devicehandler.Client
+			err := tt.devicehandler.postInit(ctx)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("postInit() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr && tt.devicehandler.Client != prevClient {
+				t.Error("postInit() must not replace the OLT client when skipped")
 			}
 		})
 	}
