@@ -89,3 +89,21 @@ func (me *MockEventProxy) SendDeviceEventWithKey(ctx context.Context, deviceEven
 	subCategory eventif.EventSubCategory, raisedTs int64, key string) error {
 	return nil
 }
+
+// SendKpiEventwithKey mocks SendKpiEventwithKey
+func (me *MockEventProxy) SendKpiEventwithKey(ctx context.Context, id string, deviceEvent *voltha.KpiEvent2, category eventif.EventCategory,
+	subCategory eventif.EventSubCategory, raisedTs int64, key string) error {
+	if raisedTs == 0 {
+		return errors.New("raisedTS cannot be zero")
+	}
+	return nil
+}
+
+// SendKpiEvent3withKey mocks SendKpiEvent3withKey
+func (me *MockEventProxy) SendKpiEvent3withKey(ctx context.Context, id string, deviceEvent *voltha.KpiEvent3, category eventif.EventCategory,
+	subCategory eventif.EventSubCategory, raisedTs int64, key string) error {
+	if raisedTs == 0 {
+		return errors.New("raisedTS cannot be zero")
+	}
+	return nil
+}

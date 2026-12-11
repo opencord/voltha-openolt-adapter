@@ -211,7 +211,7 @@ func TestOpenOltStatisticsMgr_publishMetrics(t *testing.T) {
 			} else if tt.args.statType == ONURXPowerStats {
 				tt.args.val = StatMgr.convertOnuRxPowerStats(&openolt.PonRxPowerData{IntfId: 1, OnuId: 1, RxPowerMeanDbm: -12})
 			}
-			StatMgr.publishMetrics(context.Background(), tt.args.statType, tt.args.val, tt.args.label, "onu1", "openolt")
+			StatMgr.publishMetrics(context.Background(), tt.args.statType, tt.args.val, tt.args.label, "onu1", "openolt", "onu1")
 		})
 	}
 }

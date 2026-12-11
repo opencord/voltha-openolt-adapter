@@ -689,7 +689,8 @@ func (StatMgr *OpenOltStatisticsMgr) publishGemStats() {
 				onuInCache = tmp
 			}
 			statValue := StatMgr.convertGemStats(sts)
-			StatMgr.publishMetrics(context.Background(), GEMStats, statValue, onuInCache.(*OnuDevice).serialNumber, StatMgr.Device.device.Id, StatMgr.Device.device.Type)
+			StatMgr.publishMetrics(context.Background(), GEMStats, statValue, onuInCache.(*OnuDevice).serialNumber,
+				StatMgr.Device.device.Id, StatMgr.Device.device.Type, onuInCache.(*OnuDevice).deviceID)
 		}
 	}
 }
@@ -711,7 +712,8 @@ func (StatMgr *OpenOltStatisticsMgr) publishOnuStats() {
 				onuInCache = tmp
 			}
 			statValue := StatMgr.convertONUStats(sts)
-			StatMgr.publishMetrics(context.Background(), ONUStats, statValue, onuInCache.(*OnuDevice).serialNumber, StatMgr.Device.device.Id, StatMgr.Device.device.Type)
+			StatMgr.publishMetrics(context.Background(), ONUStats, statValue, onuInCache.(*OnuDevice).serialNumber,
+				StatMgr.Device.device.Id, StatMgr.Device.device.Type, onuInCache.(*OnuDevice).deviceID)
 		}
 	}
 }
@@ -737,14 +739,15 @@ func (StatMgr *OpenOltStatisticsMgr) publishOnuRxPowerStats() {
 				continue
 			}
 			statValue := StatMgr.convertOnuRxPowerStats(sts)
-			StatMgr.publishMetrics(context.Background(), ONURXPowerStats, statValue, onuInCache.(*OnuDevice).serialNumber, StatMgr.Device.device.Id, StatMgr.Device.device.Type)
+			StatMgr.publishMetrics(context.Background(), ONURXPowerStats, statValue, onuInCache.(*OnuDevice).serialNumber,
+				StatMgr.Device.device.Id, StatMgr.Device.device.Type, onuInCache.(*OnuDevice).deviceID)
 		}
 	}
 }
 
 // publishMetrics will publish the pon port metrics
 func (StatMgr *OpenOltStatisticsMgr) publishMetrics(ctx context.Context, statType string, val map[string]float32,
-	label interface{}, devID string, devType string) {
+	label interface{}, devID string, devType string, eventKey string) {
 	logger.Debugw(ctx, "publish-metrics",
 		log.Fields{
 			"label":   label,
@@ -792,7 +795,11 @@ func (StatMgr *OpenOltStatisticsMgr) publishMetrics(ctx context.Context, statTyp
 	ke.Type = voltha.KpiEventType_slice
 	ke.Ts = float64(raisedTs)
 
-	if err := StatMgr.Device.EventProxy.SendKpiEvent(ctx, "STATS_PUBLISH_EVENT", &ke, voltha.EventCategory_EQUIPMENT, volthaEventSubCatgry, raisedTs); err != nil {
+	if eventKey == "" {
+		eventKey = devID
+	}
+
+	if err := StatMgr.Device.EventProxy.SendKpiEventwithKey(ctx, "STATS_PUBLISH_EVENT", &ke, voltha.EventCategory_EQUIPMENT, volthaEventSubCatgry, raisedTs, eventKey); err != nil {
 		logger.Errorw(ctx, "failed-to-send-stats", log.Fields{"err": err})
 	}
 }
