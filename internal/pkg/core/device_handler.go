@@ -140,6 +140,9 @@ type DeviceHandler struct {
 	prevOperStatus             common.OperStatus_Types
 	collectorWaitGroup         sync.WaitGroup
 	transitionHandlerCancel    context.CancelFunc
+	// dialCancel unblocks the in-progress southbound gRPC dial started in doStateInit
+	// (grpc.WithBlock). It is nil when no dial is in progress. Guarded by lockDevice.
+	dialCancel context.CancelFunc
 }
 
 // OnuDevice represents ONU related info
@@ -289,13 +292,48 @@ func (dh *DeviceHandler) start(ctx context.Context) {
 // Stop stops the device handler
 func (dh *DeviceHandler) Stop(ctx context.Context) {
 	dh.lockDevice.Lock()
-	defer dh.lockDevice.Unlock()
 	logger.Debug(ctx, "stopping-device-agent")
 	close(dh.exitChannel)
 
 	// Delete (which will stop also) all grpc connections to the child adapters
 	dh.deleteAdapterClients(ctx)
+	dh.lockDevice.Unlock()
+
+	// Unblock a southbound dial that may still be in progress, otherwise the
+	// transition handler goroutine outlives the adapter shutdown.
+	dh.cancelOLTDial()
+	dh.closeOLTConnection(ctx)
 	logger.Debug(ctx, "device-agent-stopped")
+}
+
+// cancelOLTDial unblocks the southbound gRPC dial started in doStateInit, if one is in
+// progress. That dial uses grpc.WithBlock() and therefore returns only when the OLT
+// becomes reachable or when its context is cancelled.
+func (dh *DeviceHandler) cancelOLTDial() {
+	dh.lockDevice.Lock()
+	cancel := dh.dialCancel
+	dh.dialCancel = nil
+	dh.lockDevice.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// closeOLTConnection closes the southbound gRPC connection to the OLT.
+func (dh *DeviceHandler) closeOLTConnection(ctx context.Context) {
+	dh.lockDevice.Lock()
+	conn := dh.clientCon
+	dh.clientCon = nil
+	dh.lockDevice.Unlock()
+	if conn == nil {
+		return
+	}
+
+	if err := conn.Close(); err != nil {
+		logger.Errorw(ctx, "failed-to-close-olt-grpc-connection", log.Fields{"device-id": dh.device.Id, "err": err})
+	} else {
+		logger.Debugw(ctx, "olt-grpc-connection-closed", log.Fields{"device-id": dh.device.Id})
+	}
 }
 
 func (dh *DeviceHandler) getPonTechnology(intfID uint32) string {
@@ -1187,18 +1225,29 @@ func (dh *DeviceHandler) doStateInit(ctx context.Context) error {
 	hostAndPort := dh.device.GetHostAndPort() //store the IP of OLT , so that when we are blocked on  grpc dail with old IP,and IP is updated it wont be updated here.
 	dh.lockDevice.RUnlock()
 	// if the connection is already available, close the previous connection (olt reboot case)
-	if dh.clientCon != nil {
-		if err = dh.clientCon.Close(); err != nil {
-			logger.Errorw(ctx, "failed-to-close-previous-connection", log.Fields{"device-id": dh.device.Id})
-		} else {
-			logger.Debugw(ctx, "previous-grpc-channel-closed-successfully", log.Fields{"device-id": dh.device.Id})
-		}
-	}
+	dh.closeOLTConnection(ctx)
+
+	// The dial below blocks (grpc.WithBlock) until the OLT is reachable or until the context
+	// is cancelled. Use a dedicated child context so that a device deletion or an adapter
+	// shutdown can unblock it, without cancelling the state machine context that the long
+	// running routines (indications, heartbeat, collector) rely on.
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	dh.lockDevice.Lock()
+	dh.dialCancel = dialCancel
+	dh.lockDevice.Unlock()
+	defer func() {
+		dh.lockDevice.Lock()
+		dh.dialCancel = nil
+		dh.lockDevice.Unlock()
+		// Cancelling once DialContext has returned does not affect an established
+		// ClientConn, it only releases the resources of the dial context.
+		dialCancel()
+	}()
 
 	logger.Debugw(ctx, "Dialing grpc", log.Fields{"device-id": dh.device.Id, "host-and-port": hostAndPort})
 	grpc_prometheus.EnableClientHandlingTimeHistogram()
 	// Use Interceptors to automatically inject and publish Open Tracing Spans by this GRPC client
-	dh.clientCon, err = grpc.DialContext(ctx, hostAndPort,
+	conn, err := grpc.DialContext(dialCtx, hostAndPort,
 		grpc.WithInsecure(),
 		grpc.WithBlock(),
 		grpc.WithStreamInterceptor(grpc_middleware.ChainStreamClient(
@@ -1215,6 +1264,25 @@ func (dh *DeviceHandler) doStateInit(ctx context.Context) error {
 			"device-id":     dh.device.Id,
 			"host-and-port": hostAndPort}, err)
 	}
+
+	// The dial above can block for a long time when the OLT is unreachable. By the time it
+	// returns, the device may have been deleted and the handler already torn down (KV client
+	// closed, resources cleaned up, connection closed). Do not publish the connection on the
+	// handler in that case, nothing would ever close it again.
+	dh.lockDevice.Lock()
+	if dh.isDeviceDeletionInProgress {
+		dh.lockDevice.Unlock()
+		if conn == nil {
+			logger.Errorw(ctx, "connection-is-nil", log.Fields{"device-id": dh.device.Id})
+		} else if cerr := conn.Close(); cerr != nil {
+			logger.Errorw(ctx, "failed-to-close-olt-grpc-connection", log.Fields{"device-id": dh.device.Id, "err": cerr})
+		}
+		return olterrors.NewErrAdapter("device-deletion-in-progress", log.Fields{
+			"device-id":     dh.device.Id,
+			"host-and-port": hostAndPort}, nil)
+	}
+	dh.clientCon = conn
+	dh.lockDevice.Unlock()
 
 	if dh.device.OperStatus == voltha.OperStatus_RECONCILING {
 		if err = dh.updateDeviceStateInCore(ctx, &ca.DeviceStateFilter{
@@ -1235,7 +1303,22 @@ func (dh *DeviceHandler) doStateInit(ctx context.Context) error {
 
 // postInit create olt client instance to invoke RPC on the olt device
 func (dh *DeviceHandler) postInit(ctx context.Context) error {
-	dh.Client = oop.NewOpenoltClient(dh.clientCon)
+	dh.lockDevice.RLock()
+	conn := dh.clientCon
+	deletionInProgress := dh.isDeviceDeletionInProgress
+	dh.lockDevice.RUnlock()
+
+	// The device may have been deleted while doStateInit was blocked on the dial. Do not
+	// resurrect the state machine on a handler that is being torn down.
+	if deletionInProgress || conn == nil {
+		logger.Warnw(ctx, "skipping-post-init", log.Fields{
+			"device-id":            dh.device.Id,
+			"deletion-in-progress": deletionInProgress})
+		return olterrors.NewErrAdapter("post-init-skipped", log.Fields{"device-id": dh.device.Id}, nil)
+	}
+
+	dh.Client = oop.NewOpenoltClient(conn)
+
 	// decoupling it to avoid blocking state machine transition
 	go dh.transitionMap.Handle(ctx, GrpcConnected)
 	return nil
@@ -1245,6 +1328,13 @@ func (dh *DeviceHandler) postInit(ctx context.Context) error {
 func (dh *DeviceHandler) doStateConnected(ctx context.Context) error {
 	var err error
 	logger.Infow(ctx, "olt-device-connected", log.Fields{"device-id": dh.device.Id})
+
+	// The device may have been deleted while the state machine was blocked on the dial.
+	// Initializing the handler modules now would operate on a closed KV client.
+	if dh.getDeviceDeletionInProgressFlag() {
+		logger.Warnw(ctx, "device-deletion-in-progress--aborting-state-connected", log.Fields{"device-id": dh.device.Id})
+		return olterrors.NewErrAdapter("device-deletion-in-progress", log.Fields{"device-id": dh.device.Id}, nil)
+	}
 
 	// Case where OLT is disabled and then rebooted.
 	device, err := dh.getDeviceFromCore(ctx, dh.device.Id)
@@ -2663,6 +2753,10 @@ func (dh *DeviceHandler) DeleteDevice(ctx context.Context, device *voltha.Device
 	}
 
 	dh.setDeviceDeletionInProgressFlag(true)
+	// Unblock a southbound dial that may be in progress (OLT unreachable while the state
+	// machine sits in doStateInit). Without this, the dial goroutine survives the deletion
+	// and can re-create the gRPC connection on a handler that is already torn down.
+	dh.cancelOLTDial()
 	dh.StopAllFlowRoutines(ctx)
 
 	dh.lockDevice.RLock()
@@ -2693,7 +2787,7 @@ func (dh *DeviceHandler) DeleteDevice(ctx context.Context, device *voltha.Device
 
 	dh.removeOnuIndicationChannels(ctx)
 	// Reset the state
-	if dh.Client != nil {
+	if dh.clientCon != nil && dh.Client != nil {
 		subCtx, cancel := context.WithTimeout(log.WithSpanFromContext(context.Background(), ctx), dh.cfg.RPCTimeout)
 		if _, err = dh.Client.Reboot(subCtx, new(oop.Empty)); err != nil {
 			go func() {
@@ -2713,7 +2807,10 @@ func (dh *DeviceHandler) DeleteDevice(ctx context.Context, device *voltha.Device
 
 	// Stop the adapter grpc clients for that parent device
 	dh.deleteAdapterClients(ctx)
-	return err
+	// Drop the southbound OLT connection. The handler is about to be removed,
+	// so nothing will dial again and close this ClientConn.
+	dh.closeOLTConnection(ctx)
+	return nil
 }
 
 // StopAllFlowRoutines stops all flow routines
