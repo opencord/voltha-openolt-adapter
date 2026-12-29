@@ -2025,9 +2025,17 @@ func (dh *DeviceHandler) processDiscONULOSClear(ctx context.Context, onuDiscInd 
 	})
 }
 
-func (dh *DeviceHandler) handleOnuDiscoveryProcessingError(ctx context.Context, err error, sn string, tpInstExists bool) {
+func (dh *DeviceHandler) handleOnuDiscoveryProcessingError(ctx context.Context, err error, sn string, tpInstExists bool, discEntryCreated bool) {
 	if err != nil || tpInstExists {
-		logger.Infow(ctx, "onu-processing-errored-out-not-adding-to-discovery-map", log.Fields{"sn": sn})
+		message := "onu-discovery-processing-failed"
+		if err == nil {
+			message = "onu-discovery-processing-skipped-tp-already-exists"
+		}
+		logger.Infow(ctx, message, log.Fields{"sn": sn, "err": err, "discEntryCreated": discEntryCreated})
+		// Remove the in-process marker on error so that subsequent discovery indications processed again.
+		if discEntryCreated {
+			dh.discOnus.Delete(sn)
+		}
 	} else {
 		// once the function completes set the value to false so that
 		// we know the processing has inProcess.
@@ -2041,13 +2049,14 @@ func (dh *DeviceHandler) handleOnuDiscoveryProcessingError(ctx context.Context, 
 func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.OnuDiscIndication) error {
 	var error error
 	var tpInstExists bool
+	var discEntryCreated bool
 
 	channelID := onuDiscInd.GetIntfId()
 	parentPortNo := plt.IntfIDToPortNo(onuDiscInd.GetIntfId(), voltha.Port_PON_OLT)
 
 	sn := dh.stringifySerialNumber(onuDiscInd.SerialNumber)
 	defer func() {
-		dh.handleOnuDiscoveryProcessingError(ctx, error, sn, tpInstExists)
+		dh.handleOnuDiscoveryProcessingError(ctx, error, sn, tpInstExists, discEntryCreated)
 	}()
 
 	logger.Infow(ctx, "new-discovery-indication", log.Fields{"sn": sn})
@@ -2080,6 +2089,7 @@ func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.
 		dh.processDiscONULOSClear(ctx, onuDiscInd, sn)
 		return nil
 	}
+	discEntryCreated = true
 	var onuID uint32
 
 	// check the ONU is already know to the OLT
@@ -2099,13 +2109,11 @@ func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.
 				// this probably means NOT FOUND, so just create a new device
 				onuDevice = nil
 			case codes.DeadlineExceeded:
-				// if the call times out, cleanup and exit
-				dh.discOnus.Delete(sn)
+				// if the call times out, exit
 				error = olterrors.NewErrTimeout("get-child-device", log.Fields{"device-id": dh.device.Id}, error)
 				return error
 			default:
 				//any other rpc errors
-				dh.discOnus.Delete(sn)
 				error = olterrors.NewErrAdapter("unexpected error code while fetching device from core", log.Fields{"device-id": dh.device.Id, "sn": sn}, error)
 				return error
 			}
@@ -2118,7 +2126,6 @@ func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.
 		// we need to create a new ChildDevice
 		ponintfid := onuDiscInd.GetIntfId()
 		if ponintfid >= dh.totalPonPorts || ponintfid >= uint32(len(dh.resourceMgr)) || dh.resourceMgr[ponintfid] == nil {
-			dh.discOnus.Delete(sn)
 			error = olterrors.NewErrNotFound("resource-manager", log.Fields{
 				"pon-intf-id":   ponintfid,
 				"serial-number": sn}, nil)
@@ -2128,10 +2135,7 @@ func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.
 		logger.Infow(ctx, "creating-new-onu-got-onu-id", log.Fields{"sn": sn, "onuId": onuID})
 
 		if error != nil {
-			// if we can't create an ID in resource manager,
-			// cleanup and exit
-			dh.discOnus.Delete(sn)
-
+			// if we can't create an ID in resource manager, exit
 			error = olterrors.NewErrAdapter("resource-manager-get-onu-id-failed", log.Fields{
 				"pon-intf-id":   ponintfid,
 				"serial-number": sn}, error)
@@ -2146,7 +2150,6 @@ func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.
 			SerialNumber: sn,
 			OnuId:        onuID,
 		}, ponintfid); error != nil {
-			dh.discOnus.Delete(sn)
 			dh.resourceMgr[ponintfid].FreeonuID(ctx, []uint32{onuID}) // NOTE I'm not sure this method is actually cleaning up the right thing
 			return error
 		}
@@ -2196,6 +2199,7 @@ func (dh *DeviceHandler) onuDiscIndication(ctx context.Context, onuDiscInd *oop.
 		OperStatus:     common.OperStatus_DISCOVERED,
 		ConnStatus:     common.ConnectStatus_REACHABLE,
 	}, onuID, onuDiscInd.GetIntfId(), onuDevice); error != nil {
+		dh.onus.Delete(onuKey)
 		return error
 	}
 
